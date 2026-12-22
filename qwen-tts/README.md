@@ -26,10 +26,11 @@ El audio (`{nombre}.wav`) y su informe (`{nombre}.json`) quedan en el volumen `q
 
 ## Cómo evita que suene plano
 
-El modelo no admite indicaciones de tono al clonar, así que se eligen tomas:
+Se generan varias tomas de cada fragmento y se elige la mejor:
 
 - El guion se divide en fragmentos y **cada pregunta va aparte**. Una línea en blanco es una pausa larga.
-- Se generan 3 tomas por fragmento y 8 por pregunta. De cada una se mide el texto que oye Whisper, el parecido
+- Se generan 3 tomas por fragmento y 16 por pregunta, la mitad con una instrucción de tono interrogativo
+  (`INSTRUCCION_PREGUNTA`). De cada una se mide el texto que oye Whisper, el parecido
   de la voz y la curva de tono.
 - En las preguntas gana la que sube al final (de 4 a 10 semitonos; menos con «qué», «cómo»...). En el resto, la de
   tono más variado. Si ninguna cumple, se repite hasta 3 rondas.

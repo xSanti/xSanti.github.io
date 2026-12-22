@@ -3,9 +3,9 @@
     modal deploy app.py
     modal run app.py --guion guion.txt --voz "Mi voz" --salida salida.wav
 
-El modelo no admite indicaciones de tono al clonar. Para que la locución no suene plana
-se generan varias tomas de cada fragmento, se mide su curva de tono y se elige la mejor;
-las preguntas van aparte, con más tomas y exigiendo que el tono suba al final.
+Para que la locución no suene plana se generan varias tomas de cada fragmento, se mide su
+curva de tono y se elige la mejor. Las preguntas van aparte, con más tomas, una instrucción
+de tono en la mitad de ellas y exigiendo que el tono suba al final.
 """
 
 import difflib
@@ -31,6 +31,12 @@ LOCUCIONES_DIR = "/locuciones"
 MAX_FRAGMENTO = 220  # caracteres que se generan de una vez
 LOTE = 8  # tomas simultáneas en la GPU
 VOLUMEN_DB = -20.0
+# La clonación no documenta instrucciones, pero las acepta. En una prueba con 4 preguntas
+# dieron 26 tomas buenas de 64, frente a 21 sin ellas.
+INSTRUCCION_PREGUNTA = (
+    "Speak with a curious, genuinely questioning tone, "
+    "with a clear rising intonation at the end of the question."
+)
 PAUSA_FRASE_MS = 350
 PAUSA_PREGUNTA_MS = 550  # tras una pregunta, para que respire
 PAUSA_PARRAFO_MS = 900
@@ -225,23 +231,29 @@ class Motor:
             v = self.tts.model.extract_speaker_embedding(audio=onda, sr=destino).float().flatten()
         return v / v.norm()
 
-    def _tomas(self, textos, voces, huella) -> list[dict]:
+    def _tomas(self, textos, instrucciones, voz, huella) -> list[dict]:
         ondas, frecuencia = self.tts.generate_voice_clone(
             text=textos,
             language="Spanish",
-            voice_clone_prompt=voces,
+            voice_clone_prompt=[voz] * len(textos),
+            instruct_ids=[
+                self.tts._tokenize_texts([self.tts._build_instruct_text(i)])[0] if i else None
+                for i in instrucciones
+            ],
             non_streaming_mode=True,
             # 12,5 códigos por segundo; el margen corta las tomas que se desbocan.
             max_new_tokens=60 + 2 * max(map(len, textos)),
         )
         tomas = []
-        for texto, voz, onda, oido in zip(textos, voces, ondas, self.transcribir(ondas, frecuencia)):
+        for texto, instruccion, onda, oido in zip(
+            textos, instrucciones, ondas, self.transcribir(ondas, frecuencia)
+        ):
             subida, rango = entonacion(onda, frecuencia)
             tomas.append(
                 {
                     "onda": onda,
                     "frecuencia": frecuencia,
-                    "modo": "timbre" if voz.x_vector_only_mode else "completo",
+                    "instruccion": bool(instruccion),
                     "oido": oido,
                     "parecido": round(parecido(texto, oido), 3),
                     "voz": round(float(self._huella(onda, frecuencia) @ huella), 3),
@@ -252,7 +264,7 @@ class Motor:
         return tomas
 
     def sintetizar(
-        self, audio, transcripcion, texto, tomas=3, tomas_pregunta=8, rondas=3, semilla=0
+        self, audio, transcripcion, texto, tomas=3, tomas_pregunta=16, rondas=3, semilla=0
     ) -> tuple[bytes, list[dict]]:
         """Devuelve el WAV y un informe por fragmento."""
         import soundfile as sf
@@ -267,24 +279,20 @@ class Motor:
 
         onda_ref, frecuencia_ref = sf.read(io.BytesIO(audio), dtype="float32")
         huella = self._huella(onda_ref, frecuencia_ref)
-        referencia = (onda_ref, frecuencia_ref)
-        # «completo» imita también la forma de hablar de la referencia; «timbre» solo
-        # copia la voz, y deja más libertad al modelo para entonar las preguntas.
-        completo = self.tts.create_voice_clone_prompt(referencia, transcripcion)[0]
-        timbre = self.tts.create_voice_clone_prompt(referencia, x_vector_only_mode=True)[0]
+        voz = self.tts.create_voice_clone_prompt((onda_ref, frecuencia_ref), transcripcion)[0]
 
         mejores = [None] * len(textos)
         for ronda in range(rondas):
             pendientes = [i for i, t in enumerate(textos) if not mejores[i] or not es_buena(t, mejores[i])]
             trabajos = [
-                (i, timbre if es_pregunta(textos[i]) and n % 2 else completo)
+                (i, INSTRUCCION_PREGUNTA if es_pregunta(textos[i]) and n % 2 else None)
                 for i in pendientes
                 for n in range(tomas_pregunta if es_pregunta(textos[i]) else tomas)
             ]
             trabajos.sort(key=lambda t: len(textos[t[0]]))  # lotes de longitud parecida
             for inicio in range(0, len(trabajos), LOTE):
                 lote = trabajos[inicio : inicio + LOTE]
-                nuevas = self._tomas([textos[i] for i, _ in lote], [v for _, v in lote], huella)
+                nuevas = self._tomas([textos[i] for i, _ in lote], [ins for _, ins in lote], voz, huella)
                 for (i, _), toma in zip(lote, nuevas):
                     toma["ronda"] = ronda + 1
                     toma["puntos"] = round(puntuar(textos[i], toma), 2)
