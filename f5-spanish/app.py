@@ -12,6 +12,7 @@ import re
 import tempfile
 import unicodedata
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 import modal
@@ -25,6 +26,7 @@ WHISPER = "openai/whisper-large-v3-turbo"  # el que usa f5-tts para transcribir
 MODELO_DIR = "/modelos/f5-spanish"
 VOCODER_DIR = "/modelos/vocos"
 VOCES_DIR = "/voces"
+LOCUCIONES_DIR = "/locuciones"
 
 MAX_TEXTO = 10_000  # caracteres por petición
 MAX_FRAGMENTO = 150  # caracteres que se generan de una vez
@@ -67,6 +69,7 @@ image = (
 
 app = modal.App("f5-spanish", image=image)
 voces = modal.Volume.from_name("f5-spanish-voces", create_if_missing=True)
+locuciones = modal.Volume.from_name("f5-spanish-locuciones", create_if_missing=True)
 
 
 # --- Texto -------------------------------------------------------------------
@@ -302,7 +305,7 @@ def crear_api(motor, biblioteca):
     from typing import Annotated
 
     from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse, StreamingResponse
 
     api = FastAPI(title="F5-TTS Spanish")
 
@@ -358,8 +361,12 @@ def crear_api(motor, biblioteca):
             wav, texto_ref, texto, velocidad, pasos, semilla, intentos
         )
         dudosos = sum(f["parecido"] is not None and f["parecido"] < PARECIDO_MINIMO for f in informe)
-        return Response(
-            resultado, media_type="audio/wav", headers={"X-Fragmentos-Dudosos": str(dudosos)}
+        # A trozos: un contenedor restringido no puede devolver más de 2 MB de una vez.
+        trozos = (resultado[i : i + 2**19] for i in range(0, len(resultado), 2**19))
+        return StreamingResponse(
+            trozos,
+            media_type="audio/wav",
+            headers={"X-Fragmentos-Dudosos": str(dudosos), "Content-Length": str(len(resultado))},
         )
 
     return api
@@ -370,7 +377,7 @@ def crear_api(motor, biblioteca):
 
 @app.cls(
     gpu="A10",
-    volumes={VOCES_DIR: voces},
+    volumes={VOCES_DIR: voces, LOCUCIONES_DIR: locuciones},
     timeout=1200,
     scaledown_window=120,
     max_containers=2,  # tope de gasto
@@ -387,16 +394,30 @@ class F5Spanish:
         return self.biblioteca.guardar(nombre, *self.motor.preparar_voz(audio, transcripcion))
 
     @modal.method()
-    def locutar(self, texto: str, voz: str, velocidad: float = 1.0, **opciones) -> tuple[bytes, list[dict]]:
+    def locutar(self, texto: str, voz: str, velocidad: float = 1.0, **opciones) -> tuple[str, list[dict]]:
         """Locuta con una voz guardada (id o nombre)."""
-        return self.motor.sintetizar(*self.biblioteca.leer(voz), texto, velocidad, **opciones)
+        return self._guardar(self.motor.sintetizar(*self.biblioteca.leer(voz), texto, velocidad, **opciones))
 
     @modal.method()
     def clonar(
         self, texto: str, audio: bytes, transcripcion: str = "", velocidad: float = 1.0, **opciones
-    ) -> tuple[bytes, list[dict]]:
-        """Locuta con la voz de un audio, sin guardarla."""
-        return self.motor.sintetizar(*self.motor.preparar_voz(audio, transcripcion), texto, velocidad, **opciones)
+    ) -> tuple[str, list[dict]]:
+        """Locuta con la voz de un audio, sin guardar la voz."""
+        voz = self.motor.preparar_voz(audio, transcripcion)
+        return self._guardar(self.motor.sintetizar(*voz, texto, velocidad, **opciones))
+
+    def _guardar(self, resultado) -> tuple[str, list[dict]]:
+        """Deja el WAV y su informe en el volumen y devuelve el nombre del WAV.
+
+        Un contenedor restringido no puede devolver más de 2 MB de una vez.
+        """
+        audio, informe = resultado
+        nombre = f"{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+        raiz = Path(LOCUCIONES_DIR)
+        (raiz / f"{nombre}.wav").write_bytes(audio)
+        (raiz / f"{nombre}.json").write_text(json.dumps(informe, ensure_ascii=False, indent=1), "utf-8")
+        locuciones.commit()
+        return f"{nombre}.wav", informe
 
     # Exige las cabeceras Modal-Key y Modal-Secret.
     @modal.asgi_app(requires_proxy_auth=True)
@@ -419,12 +440,12 @@ def main(
         raise SystemExit("Indica --voz o --referencia, uno de los dos.")
     texto = Path(guion).read_text("utf-8") if guion else texto
     if voz:
-        audio, informe = F5Spanish().locutar.remote(texto, voz, velocidad)
+        fichero, informe = F5Spanish().locutar.remote(texto, voz, velocidad)
     else:
-        audio, informe = F5Spanish().clonar.remote(
+        fichero, informe = F5Spanish().clonar.remote(
             texto, Path(referencia).read_bytes(), transcripcion, velocidad
         )
-    Path(salida).write_bytes(audio)
+    Path(salida).write_bytes(b"".join(locuciones.read_file(fichero)))
     print(f"Audio guardado en {salida}")
     for f in informe:
         if f["parecido"] < PARECIDO_MINIMO:
