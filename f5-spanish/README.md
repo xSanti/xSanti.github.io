@@ -24,10 +24,10 @@ import modal
 
 f5 = modal.Cls.from_name("f5-spanish", "F5Spanish")()
 f5.guardar_voz.remote("Mi voz", open("voz.wav", "rb").read())  # una sola vez
-fichero, informe = f5.locutar.remote(open("guion.txt").read(), "Mi voz")
+nombre = f5.locutar.remote(open("guion.txt").read(), "Mi voz")
 
 locuciones = modal.Volume.from_name("f5-spanish-locuciones")
-open("salida.wav", "wb").write(b"".join(locuciones.read_file(fichero)))
+open("salida.wav", "wb").write(b"".join(locuciones.read_file(f"{nombre}.wav")))
 ```
 
 O desde la terminal:
@@ -42,7 +42,7 @@ desde la web de Modal. Las voces están en `f5-spanish-voces`.
 
 **Guiones largos:** el texto se genera por fragmentos de frases completas, con una pausa entre ellos y otra
 más larga en cada línea en blanco. Whisper transcribe cada fragmento; si no coincide con el guion, se repite
-hasta 3 veces y se queda el mejor. `informe` trae, por fragmento, los tiempos y lo que se ha oído.
+hasta 3 veces y se queda el mejor. Junto al WAV, `{nombre}.json` trae, por fragmento, los tiempos y lo que se ha oído.
 Las siglas se leen mejor escritas como suenan («pe de efe», «te pe uve»).
 
 ## API HTTP

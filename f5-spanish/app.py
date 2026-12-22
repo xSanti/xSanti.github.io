@@ -32,7 +32,7 @@ MAX_TEXTO = 10_000  # caracteres por petición
 MAX_FRAGMENTO = 150  # caracteres que se generan de una vez
 PAUSA_FRASE_MS = 350
 PAUSA_PARRAFO_MS = 900
-PARECIDO_MINIMO = 0.95  # por debajo, el fragmento se repite
+PARECIDO_MINIMO = 0.99  # por debajo, el fragmento se repite
 MAX_AUDIO = 20 * 1024 * 1024  # bytes del audio de referencia
 MAX_REFERENCIA_S = 12  # f5-tts recorta la referencia a partir de aquí
 
@@ -394,20 +394,20 @@ class F5Spanish:
         return self.biblioteca.guardar(nombre, *self.motor.preparar_voz(audio, transcripcion))
 
     @modal.method()
-    def locutar(self, texto: str, voz: str, velocidad: float = 1.0, **opciones) -> tuple[str, list[dict]]:
+    def locutar(self, texto: str, voz: str, velocidad: float = 1.0, **opciones) -> str:
         """Locuta con una voz guardada (id o nombre)."""
         return self._guardar(self.motor.sintetizar(*self.biblioteca.leer(voz), texto, velocidad, **opciones))
 
     @modal.method()
     def clonar(
         self, texto: str, audio: bytes, transcripcion: str = "", velocidad: float = 1.0, **opciones
-    ) -> tuple[str, list[dict]]:
+    ) -> str:
         """Locuta con la voz de un audio, sin guardar la voz."""
         voz = self.motor.preparar_voz(audio, transcripcion)
         return self._guardar(self.motor.sintetizar(*voz, texto, velocidad, **opciones))
 
-    def _guardar(self, resultado) -> tuple[str, list[dict]]:
-        """Deja el WAV y su informe en el volumen y devuelve el nombre del WAV.
+    def _guardar(self, resultado) -> str:
+        """Deja el WAV y su informe en el volumen y devuelve su nombre, sin extensión.
 
         Un contenedor restringido no puede devolver más de 2 MB de una vez.
         """
@@ -417,7 +417,7 @@ class F5Spanish:
         (raiz / f"{nombre}.wav").write_bytes(audio)
         (raiz / f"{nombre}.json").write_text(json.dumps(informe, ensure_ascii=False, indent=1), "utf-8")
         locuciones.commit()
-        return f"{nombre}.wav", informe
+        return nombre
 
     # Exige las cabeceras Modal-Key y Modal-Secret.
     @modal.asgi_app(requires_proxy_auth=True)
@@ -440,14 +440,14 @@ def main(
         raise SystemExit("Indica --voz o --referencia, uno de los dos.")
     texto = Path(guion).read_text("utf-8") if guion else texto
     if voz:
-        fichero, informe = F5Spanish().locutar.remote(texto, voz, velocidad)
+        nombre = F5Spanish().locutar.remote(texto, voz, velocidad)
     else:
         audio = Path(referencia).read_bytes()
         if len(audio) > 2_000_000:  # límite de entrada de un contenedor restringido
             raise SystemExit("La referencia pasa de 2 MB: recórtala a 5-12 s o conviértela a MP3 o M4A.")
-        fichero, informe = F5Spanish().clonar.remote(texto, audio, transcripcion, velocidad)
-    Path(salida).write_bytes(b"".join(locuciones.read_file(fichero)))
+        nombre = F5Spanish().clonar.remote(texto, audio, transcripcion, velocidad)
+    Path(salida).write_bytes(b"".join(locuciones.read_file(f"{nombre}.wav")))
     print(f"Audio guardado en {salida}")
-    for f in informe:
+    for f in json.loads(b"".join(locuciones.read_file(f"{nombre}.json"))):
         if f["parecido"] < PARECIDO_MINIMO:
             print(f"Escucha {f['inicio_s']:.1f} s: «{f['texto']}» (se oye «{f['oido']}»)")
