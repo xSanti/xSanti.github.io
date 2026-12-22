@@ -1,13 +1,16 @@
 """F5-TTS en español (jpgallegoar/F5-Spanish) con clonación de voz, en Modal.
 
     modal deploy app.py
-    modal run app.py --texto "Hola" --referencia voz.wav --salida salida.wav
+    modal run app.py --guion guion.txt --voz "Mi voz" --salida salida.wav
 """
 
+import difflib
 import io
 import json
+import random
 import re
 import tempfile
+import unicodedata
 import uuid
 from pathlib import Path
 
@@ -23,7 +26,11 @@ MODELO_DIR = "/modelos/f5-spanish"
 VOCODER_DIR = "/modelos/vocos"
 VOCES_DIR = "/voces"
 
-MAX_TEXTO = 3000  # caracteres por petición
+MAX_TEXTO = 10_000  # caracteres por petición
+MAX_FRAGMENTO = 150  # caracteres que se generan de una vez
+PAUSA_FRASE_MS = 350
+PAUSA_PARRAFO_MS = 900
+PARECIDO_MINIMO = 0.95  # por debajo, el fragmento se repite
 MAX_AUDIO = 20 * 1024 * 1024  # bytes del audio de referencia
 MAX_REFERENCIA_S = 12  # f5-tts recorta la referencia a partir de aquí
 
@@ -95,6 +102,37 @@ def normalizar(texto: str) -> str:
     return re.sub(r"\s+", " ", texto).strip()
 
 
+def fragmentar(texto: str) -> list[list[str]]:
+    """Divide un guion en párrafos (línea en blanco) y estos en fragmentos de frases completas."""
+    parrafos = []
+    for parrafo in re.split(r"\n\s*\n", texto):
+        fragmentos = []
+        for frase in re.split(r"(?<=[.!?…])\s+|\n+", normalizar_lineas(parrafo)):
+            if not re.search(r"\w", frase):
+                continue
+            if fragmentos and len(fragmentos[-1]) + len(frase) < MAX_FRAGMENTO:
+                fragmentos[-1] += " " + frase
+            else:
+                fragmentos.append(frase)
+        if fragmentos:
+            parrafos.append(fragmentos)
+    return parrafos
+
+
+def normalizar_lineas(texto: str) -> str:
+    return "\n".join(normalizar(linea) for linea in texto.splitlines())
+
+
+def parecido(esperado: str, oido: str) -> float:
+    """Similitud de 0 a 1 entre dos textos, sin contar tildes, signos ni espacios."""
+
+    def letras(t):
+        t = unicodedata.normalize("NFD", normalizar(t).lower())
+        return "".join(c for c in t if c.isalnum())
+
+    return difflib.SequenceMatcher(None, letras(esperado), letras(oido), autojunk=False).ratio()
+
+
 # --- Motor -------------------------------------------------------------------
 
 
@@ -141,53 +179,146 @@ class Motor:
                 raise ValueError("No se ha reconocido voz en el audio de referencia.")
         return Path(recortado).read_bytes(), normalizar(texto)
 
-    def sintetizar(self, audio, texto_ref, texto, velocidad=1.0, pasos=32, semilla=None) -> bytes:
-        """`audio` y `texto_ref` son los que devuelve `preparar_voz`."""
+    def _generar(self, ref, texto_ref, texto, velocidad, pasos, semilla):
         import soundfile as sf
+        from f5_tts.infer.utils_infer import remove_silence_edges
+        from pydub import AudioSegment
 
-        texto = normalizar(texto)
-        if not texto:
+        onda, frecuencia, _ = self.tts.infer(
+            ref, texto_ref, texto, speed=velocidad, nfe_step=pasos, seed=semilla
+        )
+        wav = io.BytesIO()
+        sf.write(wav, onda, frecuencia, format="WAV", subtype="PCM_16")
+        wav.seek(0)
+        return remove_silence_edges(AudioSegment.from_wav(wav))
+
+    def _oir(self, audio) -> str:
+        with tempfile.NamedTemporaryFile(suffix=".wav") as f:
+            audio.export(f.name, format="wav")
+            return self.tts.transcribe(f.name, "spanish")
+
+    def sintetizar(
+        self, audio, texto_ref, texto, velocidad=1.0, pasos=32, semilla=None, intentos=3
+    ) -> tuple[bytes, list[dict]]:
+        """Devuelve el WAV y un informe por fragmento.
+
+        `audio` y `texto_ref` son los que devuelve `preparar_voz`. Cada fragmento se
+        transcribe y, si no se parece al texto, se repite con otra semilla hasta
+        `intentos` veces y se queda el mejor. Con `intentos=1` no se revisa.
+        """
+        from pydub import AudioSegment, effects
+
+        parrafos = fragmentar(texto)
+        if not parrafos:
             raise ValueError("El texto está vacío.")
+        semilla = random.randrange(2**31) if semilla is None else semilla
+
+        total, informe = AudioSegment.empty(), []
         with tempfile.NamedTemporaryFile(suffix=".wav") as f:
             f.write(audio)
             f.flush()
-            onda, frecuencia, _ = self.tts.infer(
-                f.name, texto_ref, texto, speed=velocidad, nfe_step=pasos, seed=semilla
-            )
+            for n, fragmentos in enumerate(parrafos, 1):
+                for i, fragmento in enumerate(fragmentos):
+                    mejor = None
+                    for intento in range(intentos):
+                        corte = self._generar(
+                            f.name, texto_ref, fragmento, velocidad, pasos, semilla + intento
+                        )
+                        oido = self._oir(corte) if intentos > 1 else ""
+                        nota = parecido(fragmento, oido) if intentos > 1 else None
+                        if mejor is None or nota > mejor[1]:
+                            mejor = (corte, nota, oido, intento + 1)
+                        if nota is None or nota >= PARECIDO_MINIMO:
+                            break
+                    corte, nota, oido, intento = mejor
+                    if len(total):
+                        total += AudioSegment.silent(PAUSA_FRASE_MS if i else PAUSA_PARRAFO_MS, 24000)
+                    inicio = len(total)
+                    total += corte
+                    informe.append(
+                        {
+                            "parrafo": n,
+                            "inicio_s": inicio / 1000,
+                            "fin_s": len(total) / 1000,
+                            "texto": fragmento,
+                            "oido": oido,
+                            "parecido": nota,
+                            "intento": intento,
+                        }
+                    )
+                    print(json.dumps(informe[-1], ensure_ascii=False))
         salida = io.BytesIO()
-        sf.write(salida, onda, frecuencia, format="WAV", subtype="PCM_16")
-        return salida.getvalue()
+        effects.normalize(total, headroom=1.0).export(salida, format="wav")
+        return salida.getvalue(), informe
+
+
+# --- Voces guardadas ---------------------------------------------------------
+
+
+class Biblioteca:
+    """Voces en el volumen: una carpeta por voz con `voz.wav` y `voz.json`."""
+
+    def __init__(self, volumen, raiz=VOCES_DIR):
+        self.volumen, self.raiz = volumen, Path(raiz)
+
+    def listar(self) -> list[dict]:
+        self.volumen.reload()
+        return [json.loads(f.read_text("utf-8")) for f in sorted(self.raiz.glob("*/voz.json"))]
+
+    def guardar(self, nombre: str, wav: bytes, transcripcion: str) -> dict:
+        voz = {"id": uuid.uuid4().hex, "nombre": nombre, "transcripcion": transcripcion}
+        destino = self.raiz / voz["id"]
+        destino.mkdir(parents=True)
+        (destino / "voz.wav").write_bytes(wav)
+        (destino / "voz.json").write_text(json.dumps(voz, ensure_ascii=False), "utf-8")
+        self.volumen.commit()
+        return voz
+
+    def buscar(self, voz: str) -> dict:
+        """Busca por id o por nombre."""
+        halladas = [v for v in self.listar() if voz in (v["id"], v["nombre"])]
+        if not halladas:
+            raise LookupError(f"No existe la voz «{voz}».")
+        if len(halladas) > 1:
+            raise ValueError(f"Hay varias voces llamadas «{voz}»: usa el id.")
+        return halladas[0]
+
+    def leer(self, voz: str) -> tuple[bytes, str]:
+        datos = self.buscar(voz)
+        return (self.raiz / datos["id"] / "voz.wav").read_bytes(), datos["transcripcion"]
+
+    def borrar(self, voz: str):
+        destino = self.raiz / self.buscar(voz)["id"]
+        for fichero in destino.iterdir():
+            fichero.unlink()
+        destino.rmdir()
+        self.volumen.commit()
 
 
 # --- API ---------------------------------------------------------------------
 
 
-def crear_api(motor, volumen, voces_dir=VOCES_DIR):
+def crear_api(motor, biblioteca):
     from typing import Annotated
 
     from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
     from fastapi.responses import JSONResponse
 
     api = FastAPI(title="F5-TTS Spanish")
-    raiz = Path(voces_dir)
 
     @api.exception_handler(ValueError)
     def _error_de_entrada(_: Request, e: ValueError):
         return JSONResponse({"detail": str(e)}, status_code=400)
+
+    @api.exception_handler(LookupError)
+    def _no_encontrado(_: Request, e: LookupError):
+        return JSONResponse({"detail": str(e)}, status_code=404)
 
     def leer_audio(subida):
         datos = subida.file.read(MAX_AUDIO + 1)
         if len(datos) > MAX_AUDIO:
             raise HTTPException(413, "El audio de referencia es demasiado grande.")
         return datos
-
-    def carpeta(voz_id):
-        # Los ids son uuid4 en hexadecimal; cualquier otra cosa no es una ruta válida.
-        if re.fullmatch(r"[0-9a-f]{32}", voz_id):
-            volumen.reload()
-            if (raiz / voz_id / "voz.json").is_file():
-                return raiz / voz_id
-        raise HTTPException(404, "Esa voz no existe.")
 
     @api.post("/voces", status_code=201)
     def crear_voz(
@@ -196,47 +327,40 @@ def crear_api(motor, volumen, voces_dir=VOCES_DIR):
         transcripcion: Annotated[str, Form()] = "",
     ):
         wav, texto = motor.preparar_voz(leer_audio(audio), transcripcion)
-        voz = {"id": uuid.uuid4().hex, "nombre": nombre, "transcripcion": texto}
-        destino = raiz / voz["id"]
-        destino.mkdir(parents=True)
-        (destino / "voz.wav").write_bytes(wav)
-        (destino / "voz.json").write_text(json.dumps(voz, ensure_ascii=False), "utf-8")
-        volumen.commit()
-        return voz
+        return biblioteca.guardar(nombre, wav, texto)
 
     @api.get("/voces")
     def listar_voces():
-        volumen.reload()
-        return [json.loads(f.read_text("utf-8")) for f in sorted(raiz.glob("*/voz.json"))]
+        return biblioteca.listar()
 
-    @api.delete("/voces/{voz_id}", status_code=204)
-    def borrar_voz(voz_id: str):
-        destino = carpeta(voz_id)
-        for fichero in destino.iterdir():
-            fichero.unlink()
-        destino.rmdir()
-        volumen.commit()
+    @api.delete("/voces/{voz}", status_code=204)
+    def borrar_voz(voz: str):
+        biblioteca.borrar(voz)
 
     @api.post("/tts", response_class=Response)
     def tts(
         texto: Annotated[str, Form(min_length=1, max_length=MAX_TEXTO)],
-        voz_id: Annotated[str, Form()] = "",
+        voz: Annotated[str, Form()] = "",
         audio: Annotated[UploadFile | None, File()] = None,
         transcripcion: Annotated[str, Form()] = "",
         velocidad: Annotated[float, Form(ge=0.5, le=2.0)] = 1.0,
         pasos: Annotated[int, Form(ge=8, le=64)] = 32,
-        semilla: Annotated[int | None, Form(ge=0, lt=2**32)] = None,
+        semilla: Annotated[int | None, Form(ge=0, lt=2**31)] = None,
+        intentos: Annotated[int, Form(ge=1, le=5)] = 3,
     ):
-        if bool(voz_id) == (audio is not None):
-            raise HTTPException(400, "Indica `voz_id` o `audio`, uno de los dos.")
-        if voz_id:
-            origen = carpeta(voz_id)
-            wav = (origen / "voz.wav").read_bytes()
-            texto_ref = json.loads((origen / "voz.json").read_text("utf-8"))["transcripcion"]
+        if bool(voz) == (audio is not None):
+            raise HTTPException(400, "Indica `voz` o `audio`, uno de los dos.")
+        if voz:
+            wav, texto_ref = biblioteca.leer(voz)
         else:
             wav, texto_ref = motor.preparar_voz(leer_audio(audio), transcripcion)
-        resultado = motor.sintetizar(wav, texto_ref, texto, velocidad, pasos, semilla)
-        return Response(resultado, media_type="audio/wav")
+        resultado, informe = motor.sintetizar(
+            wav, texto_ref, texto, velocidad, pasos, semilla, intentos
+        )
+        dudosos = sum(f["parecido"] is not None and f["parecido"] < PARECIDO_MINIMO for f in informe)
+        return Response(
+            resultado, media_type="audio/wav", headers={"X-Fragmentos-Dudosos": str(dudosos)}
+        )
 
     return api
 
@@ -247,28 +371,61 @@ def crear_api(motor, volumen, voces_dir=VOCES_DIR):
 @app.cls(
     gpu="A10",
     volumes={VOCES_DIR: voces},
-    timeout=600,
+    timeout=1200,
     scaledown_window=120,
     max_containers=2,  # tope de gasto
+    restrict_modal_access=True,
 )
 class F5Spanish:
     @modal.enter()
     def cargar(self):
         self.motor = Motor()
+        self.biblioteca = Biblioteca(voces)
 
     @modal.method()
-    def clonar(self, audio: bytes, texto: str, transcripcion: str = "", velocidad: float = 1.0) -> bytes:
-        wav, texto_ref = self.motor.preparar_voz(audio, transcripcion)
-        return self.motor.sintetizar(wav, texto_ref, texto, velocidad)
+    def guardar_voz(self, nombre: str, audio: bytes, transcripcion: str = "") -> dict:
+        return self.biblioteca.guardar(nombre, *self.motor.preparar_voz(audio, transcripcion))
+
+    @modal.method()
+    def locutar(self, texto: str, voz: str, velocidad: float = 1.0, **opciones) -> tuple[bytes, list[dict]]:
+        """Locuta con una voz guardada (id o nombre)."""
+        return self.motor.sintetizar(*self.biblioteca.leer(voz), texto, velocidad, **opciones)
+
+    @modal.method()
+    def clonar(
+        self, texto: str, audio: bytes, transcripcion: str = "", velocidad: float = 1.0, **opciones
+    ) -> tuple[bytes, list[dict]]:
+        """Locuta con la voz de un audio, sin guardarla."""
+        return self.motor.sintetizar(*self.motor.preparar_voz(audio, transcripcion), texto, velocidad, **opciones)
 
     # Exige las cabeceras Modal-Key y Modal-Secret.
     @modal.asgi_app(requires_proxy_auth=True)
     def web(self):
-        return crear_api(self.motor, voces)
+        return crear_api(self.motor, self.biblioteca)
 
 
 @app.local_entrypoint()
-def main(texto: str, referencia: str, transcripcion: str = "", salida: str = "salida.wav", velocidad: float = 1.0):
-    audio = Path(referencia).read_bytes()
-    Path(salida).write_bytes(F5Spanish().clonar.remote(audio, texto, transcripcion, velocidad))
+def main(
+    texto: str = "",
+    guion: str = "",
+    voz: str = "",
+    referencia: str = "",
+    transcripcion: str = "",
+    salida: str = "salida.wav",
+    velocidad: float = 1.0,
+):
+    """Locuta `texto` o el fichero `guion` con una `voz` guardada o un audio de `referencia`."""
+    if bool(voz) == bool(referencia):
+        raise SystemExit("Indica --voz o --referencia, uno de los dos.")
+    texto = Path(guion).read_text("utf-8") if guion else texto
+    if voz:
+        audio, informe = F5Spanish().locutar.remote(texto, voz, velocidad)
+    else:
+        audio, informe = F5Spanish().clonar.remote(
+            texto, Path(referencia).read_bytes(), transcripcion, velocidad
+        )
+    Path(salida).write_bytes(audio)
     print(f"Audio guardado en {salida}")
+    for f in informe:
+        if f["parecido"] < PARECIDO_MINIMO:
+            print(f"Escucha {f['inicio_s']:.1f} s: «{f['texto']}» (se oye «{f['oido']}»)")
