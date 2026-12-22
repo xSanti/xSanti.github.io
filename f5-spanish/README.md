@@ -73,6 +73,7 @@ curl -L "${AUTH[@]}" -X DELETE "$URL/voces/ID"                                  
 La cabecera `X-Fragmentos-Dudosos` dice cuántos fragmentos no han llegado a coincidir.
 
 **Referencia:** entre 5 y 12 s, una sola persona, sin música ni ruido. Lo que pase de 12 s se recorta.
+Desde Python o la terminal, el fichero debe ocupar menos de 2 MB (en MP3 o M4A sobra).
 
 ## Coste
 

@@ -442,9 +442,10 @@ def main(
     if voz:
         fichero, informe = F5Spanish().locutar.remote(texto, voz, velocidad)
     else:
-        fichero, informe = F5Spanish().clonar.remote(
-            texto, Path(referencia).read_bytes(), transcripcion, velocidad
-        )
+        audio = Path(referencia).read_bytes()
+        if len(audio) > 2_000_000:  # límite de entrada de un contenedor restringido
+            raise SystemExit("La referencia pasa de 2 MB: recórtala a 5-12 s o conviértela a MP3 o M4A.")
+        fichero, informe = F5Spanish().clonar.remote(texto, audio, transcripcion, velocidad)
     Path(salida).write_bytes(b"".join(locuciones.read_file(fichero)))
     print(f"Audio guardado en {salida}")
     for f in informe:
