@@ -36,9 +36,11 @@ PAUSA_PREGUNTA_MS = 550  # tras una pregunta, para que respire
 PAUSA_PARRAFO_MS = 900
 
 PARECIDO_MINIMO = 0.97  # entre el guion y lo que oye Whisper
-VOZ_MINIMA = 0.90  # similitud con la voz de referencia
+VOZ_MINIMA = 0.95  # similitud con la voz de referencia
 SUBIDA_MINIMA = 4.0  # semitonos al final de una pregunta de sí o no
 SUBIDA_MINIMA_ABIERTA = 1.5  # con «qué», «cómo»... la subida natural es menor
+SUBIDA_MAXIMA = 10.0  # por encima suena teatral
+RANGO_MAXIMO = 16.0
 
 
 def descargar_modelos():
@@ -141,12 +143,11 @@ def entonacion(onda, frecuencia) -> tuple[float, float]:
 
 
 def puntuar(texto: str, toma: dict) -> float:
-    if not es_pregunta(texto):
-        expresion = 0.5 * min(toma["rango"], 12)
-    elif es_abierta(texto):
-        expresion = min(toma["subida"], 5) + 0.5 * min(toma["rango"], 12)
-    else:
-        expresion = min(toma["subida"], 9) + 0.25 * min(toma["rango"], 12)
+    expresion = 0.25 * min(toma["rango"], 12) - 0.5 * max(0, toma["rango"] - RANGO_MAXIMO)
+    if es_pregunta(texto):
+        tope = 4 if es_abierta(texto) else 8
+        expresion += min(toma["subida"], tope) - max(0, toma["subida"] - SUBIDA_MAXIMA)
+        expresion += 2 * es_pregunta(toma["oido"])
     return (
         expresion
         - 100 * max(0, PARECIDO_MINIMO - toma["parecido"])
@@ -158,7 +159,8 @@ def es_buena(texto: str, toma: dict) -> bool:
     if toma["parecido"] < PARECIDO_MINIMO or toma["voz"] < VOZ_MINIMA:
         return False
     if es_pregunta(texto):
-        return toma["subida"] >= (SUBIDA_MINIMA_ABIERTA if es_abierta(texto) else SUBIDA_MINIMA)
+        minima = SUBIDA_MINIMA_ABIERTA if es_abierta(texto) else SUBIDA_MINIMA
+        return es_pregunta(toma["oido"]) and minima <= toma["subida"] <= SUBIDA_MAXIMA
     return True
 
 

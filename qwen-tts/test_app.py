@@ -34,10 +34,12 @@ def test_entonacion(final, minimo, maximo):
 
 
 def test_se_elige_la_que_sube_pero_no_a_cualquier_precio():
-    plana = {"parecido": 1, "voz": 0.95, "subida": 0.5, "rango": 5}
+    plana = {"parecido": 1, "voz": 0.97, "subida": 0.5, "rango": 5, "oido": "¿Es la tuya?"}
     sube = {**plana, "subida": 7}
     otra_voz = {**sube, "voz": 0.7}
+    exagerada = {**sube, "subida": 18}
     p = "¿Es la tuya?"
+    assert puntuar(p, sube) > puntuar(p, exagerada) and not es_buena(p, exagerada)
     assert puntuar(p, sube) > puntuar(p, plana) > puntuar(p, otra_voz)
     assert es_buena(p, sube) and not es_buena(p, plana) and not es_buena(p, otra_voz)
 
