@@ -45,6 +45,7 @@ PARECIDO_MINIMO = 0.97  # entre el guion y lo que oye Whisper
 VOZ_MINIMA = 0.95  # similitud con la voz de referencia
 SUBIDA_MINIMA = 4.0  # semitonos al final de una pregunta de sí o no
 SUBIDA_MINIMA_ABIERTA = 1.5  # con «qué», «cómo»... la subida natural es menor
+SUBIDA_AFIRMACION = 2.0  # si una afirmación sube más, parece una pregunta
 SUBIDA_MAXIMA = 10.0  # por encima suena teatral
 RANGO_MAXIMO = 16.0
 
@@ -154,6 +155,8 @@ def puntuar(texto: str, toma: dict) -> float:
         tope = 4 if es_abierta(texto) else 8
         expresion += min(toma["subida"], tope) - max(0, toma["subida"] - SUBIDA_MAXIMA)
         expresion += 2 * es_pregunta(toma["oido"])
+    elif texto.endswith("."):
+        expresion -= max(0, toma["subida"] - SUBIDA_AFIRMACION)
     return (
         expresion
         - 100 * max(0, PARECIDO_MINIMO - toma["parecido"])
@@ -167,7 +170,7 @@ def es_buena(texto: str, toma: dict) -> bool:
     if es_pregunta(texto):
         minima = SUBIDA_MINIMA_ABIERTA if es_abierta(texto) else SUBIDA_MINIMA
         return es_pregunta(toma["oido"]) and minima <= toma["subida"] <= SUBIDA_MAXIMA
-    return True
+    return not texto.endswith(".") or toma["subida"] <= SUBIDA_AFIRMACION
 
 
 # --- Motor -------------------------------------------------------------------

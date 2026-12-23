@@ -33,7 +33,7 @@ Se generan varias tomas de cada fragmento y se elige la mejor:
   (`INSTRUCCION_PREGUNTA`). De cada una se mide el texto que oye Whisper, el parecido
   de la voz y la curva de tono.
 - En las preguntas gana la que sube al final (de 4 a 10 semitonos; menos con «qué», «cómo»...). En el resto, la de
-  tono más variado. Si ninguna cumple, se repite hasta 3 rondas.
+  tono más variado que no suba al final. Si ninguna cumple, se repite hasta 3 rondas.
 
 `locutar` acepta `tomas`, `tomas_pregunta`, `rondas` y `semilla`. Los umbrales están al principio de `app.py`.
 Las siglas se leen mejor escritas como suenan («pe de efe»).

@@ -46,3 +46,11 @@ def test_se_elige_la_que_sube_pero_no_a_cualquier_precio():
 
 def test_parecido():
     assert parecido("Diecisiete mil tickets", "17.000 tickets") == 1
+
+
+def test_una_afirmacion_no_debe_subir():
+    baja = {"parecido": 1, "voz": 0.97, "subida": -1, "rango": 10, "oido": "Y la caja."}
+    sube = {**baja, "subida": 7, "rango": 13}
+    assert puntuar("Y la caja.", baja) > puntuar("Y la caja.", sube)
+    assert es_buena("Y la caja.", baja) and not es_buena("Y la caja.", sube)
+    assert es_buena("La de siempre:", sube)
